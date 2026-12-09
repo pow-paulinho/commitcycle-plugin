@@ -1,0 +1,85 @@
+# The public plugin repository's release workflow (CC-1474).
+#
+# scripts/publish-plugin.sh in pow-paulinho/commitcycle copies this file to
+# .github/workflows/release.yml in pow-paulinho/commitcycle-plugin. Edit this
+# copy, never the public one: the public repository is a build artifact, and a
+# hand edit made in it is overwritten by the next release.
+#
+# A release is a push to main that carries a version with no tag yet, which in
+# practice is the owner merging a release/vX.Y.Z pull request. This workflow
+# then tags that commit vX.Y.Z and stages the npm package. Staging publishes
+# nothing: npm holds the version until the owner approves it on npmjs.com
+# (Staged Packages) with 2FA. Every other push to main releases nothing.
+#
+# npm trusts this workflow by repository and file name (trusted publishing,
+# OIDC), so no npm token exists anywhere. The trusted publisher on npmjs.com
+# names pow-paulinho/commitcycle-plugin and release.yml: renaming this file
+# stops releases until the publisher is changed to match.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # push the vX.Y.Z tag
+  id-token: write # npm trusted publishing
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Is this push a release?
+        id: release
+        run: |
+          plugin="$(node -p "require('./plugin/.claude-plugin/plugin.json').version")"
+          package="$(node -p "require('./npm/package.json').version")"
+          if [ "$plugin" != "$package" ]; then
+            echo "::error::plugin.json says $plugin but npm/package.json says $package. publish-plugin.sh writes both from one value, so this checkout was edited by hand."
+            exit 1
+          fi
+          tag="v$plugin"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null \
+            && [ "$(git rev-list -n 1 "$tag")" != "$(git rev-parse HEAD)" ]; then
+            echo "$tag already tags an earlier commit, so this push changes no version and releases nothing."
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$(npm view "commitcycle@$plugin" version 2>/dev/null)" ]; then
+            echo "commitcycle@$plugin is already on npm: nothing to stage."
+          else
+            echo "stage=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag the release
+        if: steps.release.outputs.tag != ''
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+
+      - name: Stage it on npm, for the owner to approve on npmjs.com
+        if: steps.release.outputs.stage == 'yes'
+        working-directory: npm
+        run: |
+          # npm stage needs npm 11.15.0 or newer; Node 24 may bundle an older 11.
+          npm install -g "npm@^11.15.0"
+          npm stage publish

@@ -1,14 +1,14 @@
 #!/bin/sh
-# The fail-closed wrapper. This file is the E11 guarantee.
+# The wrapper that always answers. This file is the E11 guarantee.
 #
 # CC-2 tested Claude Code against a hook broken four different ways — hung past
 # its timeout, exited non-zero, printed non-JSON, and missing entirely — and the
-# write went through every time. Claude Code is fail-OPEN. So denying on failure
+# write went through every time. Claude Code is fail-OPEN. So answering on failure
 # is not something we can configure; it has to be a process that always answers.
 #
-# That is this script. Whatever happens to the core, a valid refusal reaches the
-# harness. It costs about 20 ms (CC-1) because it means three processes per call
-# instead of one, and that is the price of the guarantee.
+# That is this script. Whatever happens to the core, a valid answer reaches the
+# harness: the failure policy's (no_answer, below; open when none was chosen,
+# CC-1143). It costs about 20 ms (CC-1): three processes per call, not one.
 #
 # "Reaches the harness" was written as "reaches stdout" until CC-728, and the
 # wording was the bug. Three of the four harnesses read a decision off stdout at
@@ -102,14 +102,31 @@ case "$DIALECT" in
   *) DIALECT="claude-code" ;;
 esac
 
+# One string field of the payload, into _f, with shell builtins only (CC-1379).
+#
+# Empty when the key is missing, when it appears more than once, or when its
+# value holds a quote or a backslash this reader cannot copy verbatim. Only a
+# real object key can be spelled `"name":` with bare quotes — inside a JSON
+# string the quotes are escaped — so a second one means some tool's input
+# carries a key of the same name, and then which one is the harness's cannot
+# be told without parsing. Every caller treats empty as "decide nothing here".
+json_field() {
+  _f="${INPUT#*\"$1\":}"
+  if [ "$_f" = "$INPUT" ]; then _f=""; return; fi
+  case "$_f" in *"\"$1\":"*) _f=""; return ;; esac
+  _f="${_f# }"
+  case "$_f" in \"*) _f="${_f#\"}"; _f="${_f%%\"*}" ;; *) _f="" ;; esac
+  case "$_f" in *\\*) _f="" ;; esac
+}
+
 # The denial, with the cause, the repair FIRST, and an exit that works (CC-233).
 #
 # The first live install produced the deadlock this now avoids naming: the
 # harness runs hooks with a stripped PATH, node lived in ~/.local/node/bin, the
 # wrapper could not find it — and the denial's only remedy was `cc doctor`,
-# which the denial itself had just made unrunnable, because a downed hook
-# denies EVERY tool in the session, reads included. A remedy has to work from
-# outside the thing that is broken.
+# which the denial itself had just made unrunnable, because a downed hook then
+# denied EVERY tool in the session, reads included (it still does under closed).
+# A remedy has to work from outside the thing that is broken.
 #
 # Three rules about this text, all measured (CC-561):
 #   - The repair leads. The old message led with diagnosis (`cycle doctor`)
@@ -133,7 +150,21 @@ esac
 # is what every path here used to do — told Windsurf to allow. The sentence was
 # written, correctly, to a stream that harness does not read for a decision.
 deny_text() {
-  printf 'CC hook unavailable — denying, as this repository'"'"'s failure policy says (%s). Repair it, from OUTSIDE this session: in a checkout, run `sh packages/hook/bin/cc-provision.sh` from the repository root — it seeds the core from the committed plugin bundle, no install and no network — or `pnpm --filter @commitcycle/hook build`; for a marketplace plugin install, reinstall or update the plugin. Local and cloud are different repairs: `cycle doctor` on your machine does not fix a cloud container — the container itself must provision, which is what the SessionStart hook in .claude/settings.json does at boot. To let sessions continue through an outage like this, a person sets the failure policy to Open on the board Settings and `cycle sync` carries it down.' "$1"
+  printf 'CC hook unavailable — denying, as this repository'"'"'s failure policy says (%s). ' "$1"
+  repair_text
+}
+
+# The same outage on a closing event (CC-1379). The call has already run, so
+# there is nothing to deny: what the agent must hear is that nothing it did was
+# checked — and the guard's revert, the only containment a Bash write has,
+# never ran.
+post_text() {
+  printf 'CC hook unavailable after this call (%s) — what it changed was not checked against the zones, and nothing it wrote where this task may not write was undone. Do not build on it, and tell a human. ' "$1"
+  repair_text
+}
+
+repair_text() {
+  printf 'Repair it, from OUTSIDE this session: in a checkout, run `sh packages/hook/bin/cc-provision.sh` from the repository root — it seeds the core from the committed plugin bundle, no install and no network — or `pnpm --filter @commitcycle/hook build`; for a marketplace plugin install, reinstall or update the plugin. Local and cloud are different repairs: `cycle doctor` on your machine does not fix a cloud container — the container itself must provision, which is what the SessionStart hook in .claude/settings.json does at boot. To let sessions continue through an outage like this, a person sets the failure policy to Open on the board Settings and `cycle sync` carries it down.'
 }
 
 deny() {
@@ -160,6 +191,18 @@ deny() {
       printf '"}'
       ;;
     *)
+      # A closing event answered in PreToolUse's envelope is an answer the
+      # harness does not read (CC-1379): the core's own reply to a closing
+      # event is context for the agent under that event's name, so this is too.
+      case "$EVENT" in
+        PostToolUse|PostToolUseFailure)
+          printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"' "$EVENT"
+          post_text "$1"
+          printf '"}}'
+          [ "$DIALECT" = "codex" ] && { post_text "$1" >&2; printf '\n' >&2; }
+          return
+          ;;
+      esac
       # claude-code and codex share the envelope byte for byte. Codex also
       # takes a stderr copy, which costs a denial at exit 0 nothing and puts
       # the sentence in the log a person greps.
@@ -207,6 +250,31 @@ pass_quiet() {
 # name the real cause instead of this line crashing the wrapper.
 INPUT=$(cat 2>/dev/null || :)
 
+# Which event this is, for the envelope an answer from this file goes out in.
+json_field hook_event_name
+EVENT="$_f"
+
+# A closing event for a tool the core never records is answered here, without
+# starting node (CC-1379, audit H1). Hooks are registered on `*`, so every Read,
+# Grep and Glob paid a full node start to be told `{}` — about 30 ms each, the
+# largest single cost on the path. The names are src/tools.ts's UNRECORDED_AFTER
+# and test/wrapper-post.test.ts holds this line to it; claude-code only, since
+# that is the dialect whose `{}` this is. An ambiguous payload leaves _f empty
+# and goes to the core like any other.
+if [ "$DIALECT" = "claude-code" ]; then
+  case "$EVENT" in
+    PostToolUse|PostToolUseFailure)
+      json_field tool_name
+      case "$_f" in
+        Read|NotebookRead|Grep|Search|Glob|TodoWrite|Task|Agent|WebSearch|WebFetch) # H1: tools.ts UNRECORDED_AFTER
+          printf '{}'
+          exit 0
+          ;;
+      esac
+      ;;
+  esac
+fi
+
 # The failure policy (CC-239, D-58): what this wrapper does when the core
 # cannot answer is the REPOSITORY'S decision, made by a person on the board,
 # synced down by `cycle sync` as one line in .zones/state/failure-policy.
@@ -229,13 +297,57 @@ INPUT=$(cat 2>/dev/null || :)
 #             degraded; everything else denies. The wrapper cannot see zones,
 #             so a repository declaring secrets accepted that risk when a
 #             person chose this mode — the board says so before saving.
-#   journal → the raw payload is appended to .zones/state/guard/journal.jsonl
-#             and the call passes, announced as unwitnessed; if the journal
-#             cannot be written the mode falls back to closed, because
-#             allow-without-record is the one combination nobody chose.
-no_answer() {
+#   journal → one line naming the call is appended to
+#             .zones/state/guard/journal.jsonl and the call passes, announced
+#             as unwitnessed; if the journal cannot be written the mode falls
+#             back to closed, because allow-without-record is the one
+#             combination nobody chose.
+
+# One journal line per call: which session, event, tool, call and path —
+# never the payload (CC-1379, audit H7). The raw payload carried every Write's
+# body and every Read's result, so an outage left a growing copy of each file
+# the session touched, with no reader and no end. Values go through
+# json_field, so nothing this file cannot copy verbatim is copied at all.
+#
+# And bounded, with builtins: a counter beside the file, and at JOURNAL_MAX
+# lines the current file becomes journal.1.jsonl — copied line by line, since
+# `mv` is not a builtin — and starts over. Two generations at most.
+JOURNAL_MAX=2000
+journal_append() {
+  _jn=0
+  [ -f "$1/journal.count" ] && { IFS= read -r _jn < "$1/journal.count" || :; }
+  case "$_jn" in ''|*[!0-9]*) _jn=0 ;; esac
+  if [ "$_jn" -ge "$JOURNAL_MAX" ]; then
+    if [ -f "$1/journal.jsonl" ]; then
+      { while IFS= read -r _jl; do printf '%s\n' "$_jl"; done < "$1/journal.jsonl"; } > "$1/journal.1.jsonl" 2>/dev/null || return 1
+      : > "$1/journal.jsonl" || return 1
+    fi
+    _jn=0
+  fi
+  json_field session_id; _js="$_f"
+  json_field tool_name; _jt="$_f"
+  json_field tool_use_id; _ju="$_f"
+  json_field cwd; _jc="$_f"
+  json_field file_path; _jp="$_f"
+  [ -z "$_jp" ] && { json_field path; _jp="$_f"; }
+  [ -z "$_jp" ] && { json_field notebook_path; _jp="$_f"; }
+  printf '{"session_id":"%s","hook_event_name":"%s","tool_name":"%s","tool_use_id":"%s","cwd":"%s","path":"%s"}\n' \
+    "$_js" "$EVENT" "$_jt" "$_ju" "$_jc" "$_jp" >> "$1/journal.jsonl" 2>/dev/null || return 1
+  printf '%s\n' "$((_jn + 1))" > "$1/journal.count" 2>/dev/null
+  return 0
+}
+
+# The payload's cwd, into _cwd: its FIRST "cwd" key, which in every harness's
+# envelope is the top-level one. First-wins on purpose, unlike json_field: an
+# empty answer here means "no repository", and for the failure policy that is
+# the open default — a payload must not reach it by repeating the key.
+payload_cwd() {
   _cwd="${INPUT#*\"cwd\":\"}"
   if [ "$_cwd" = "$INPUT" ]; then _cwd=""; else _cwd="${_cwd%%\"*}"; fi
+}
+
+no_answer() {
+  payload_cwd
   _root=""; _policy="open"
   d="$_cwd"
   while [ -n "$d" ] && [ "$d" != "/" ]; do
@@ -267,10 +379,8 @@ no_answer() {
   fi
 
   if [ "$_policy" = "reads" ]; then
-    _tool="${INPUT#*\"tool_name\":\"}"
-    if [ "$_tool" = "$INPUT" ]; then _tool="${INPUT#*\"tool_name\": \"}"; fi
-    if [ "$_tool" = "$INPUT" ]; then _tool=""; else _tool="${_tool%%\"*}"; fi
-    case "$_tool" in
+    json_field tool_name
+    case "$_f" in
       Read|Glob|Grep)
         allow_degraded "CC hook down ($1) — allowed by this repository's failure policy: reads stay open while the core is out. Writes are still denied. Run \`cycle doctor\` in a terminal when you can."
         exit 0 ;;
@@ -280,7 +390,7 @@ no_answer() {
   fi
 
   if [ "$_policy" = "journal" ] && [ -n "$_root" ]; then
-    if printf '%s\n' "$INPUT" >> "$_root/.zones/state/guard/journal.jsonl" 2>/dev/null; then
+    if journal_append "$_root/.zones/state/guard"; then
       allow_degraded "CC hook down ($1) — allowed and journaled by this repository's failure policy. Nothing is enforcing zones until the core returns, and this call is on the unwitnessed record."
       exit 0
     fi
@@ -313,8 +423,8 @@ else
   done
   if [ -z "$NODE_BIN" ]; then
     # The lexically last nvm install. Imperfect ordering across major versions,
-    # deliberately tolerated: any working node beats a denial that blocks the
-    # whole session, and CC_HOOK_NODE exists for whoever needs it exact.
+    # deliberately tolerated: any working node beats no core (calls unchecked,
+    # or every one denied under closed); CC_HOOK_NODE is there to pin it exact.
     for candidate in "$HOME/.nvm/versions/node"/*/bin/node; do
       [ -x "$candidate" ] && NODE_BIN="$candidate"
     done
@@ -324,6 +434,33 @@ fi
 if [ -z "$NODE_BIN" ]; then
   no_answer "node was not found on the PATH or in the usual install locations — set CC_HOOK_NODE to your node binary"
   exit 0
+fi
+
+# The core's V8 code cache (CC-1379, audit H2). Measured on 2026-10-24 at about
+# 9 ms of an 87 ms call (p50, 40 runs each way): compiling the 250 KB bundle,
+# most of it yaml and zod, is paid again by every call without one.
+#
+# WHERE it lives is the decision, because a cache entry is code the referee
+# will run, and Node checks it against a checksum of the source, not a
+# signature. Node's default is a directory under os.tmpdir() that any local
+# user can create first — and per Node's own docs a cache directory the user
+# cannot write is still read. A NODE_COMPILE_CACHE inherited from the caller is
+# a directory somebody else chose. So neither is honoured: the cache lives in
+# this repository's .zones/state, the hook's own memory, which no tool may
+# write (D-57, E15) and whose compromise already hands over every grant — the
+# cache adds no door the trust root does not already guard. A repository that
+# has not opted in gets no cache and no directory (CC-175).
+payload_cwd
+_cache=""
+d="$_cwd"
+while [ -n "$d" ] && [ "$d" != "/" ]; do
+  if [ -f "$d/.zones/zones.yml" ]; then _cache="$d/.zones/state/cache"; break; fi
+  d="${d%/*}"
+done
+if [ -n "$_cache" ]; then
+  NODE_COMPILE_CACHE="$_cache"; export NODE_COMPILE_CACHE; unset NODE_DISABLE_COMPILE_CACHE
+else
+  unset NODE_COMPILE_CACHE; NODE_DISABLE_COMPILE_CACHE=1; export NODE_DISABLE_COMPILE_CACHE
 fi
 
 # GNU coreutils ships `timeout`; macOS has it as `gtimeout` when installed.
@@ -376,7 +513,7 @@ if [ "$DIALECT" = "windsurf" ]; then
   esac
 fi
 
-# Non-zero exit, empty output, or output that is not a JSON object → deny.
+# Non-zero exit, empty output, or output that is not a JSON object → no_answer.
 case "$OUT" in
   '{'*'}') ;;
   *) STATUS=1 ;;
